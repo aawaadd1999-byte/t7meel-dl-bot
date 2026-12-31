@@ -63,6 +63,78 @@ os.makedirs(WORK, exist_ok=True)
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
 
+# --- free-tier limits (public bot) -------------------------------------
+DAILY_PER_USER = int(os.environ.get("DAILY_PER_USER", "10"))
+GLOBAL_DAILY = int(os.environ.get("GLOBAL_DAILY", "500"))
+RATE_SECS = int(os.environ.get("RATE_SECS", "20"))
+FREE_MAX_MB = int(os.environ.get("FREE_MAX_MB", "20"))
+QUOTA_FILE = os.path.join(WORK, "quota.json")
+QUOTA = {"date": "", "global": 0, "users": {}, "files": 0, "day_files": 0}
+QUOTA_LOCK = threading.Lock()
+LAST_REQ = {}
+
+
+def _today():
+    return time.strftime("%Y-%m-%d")
+
+
+def quota_load():
+    try:
+        with open(QUOTA_FILE) as fh:
+            QUOTA.update(json.load(fh))
+    except Exception:
+        pass
+    if QUOTA.get("date") != _today():
+        QUOTA.update({"date": _today(), "global": 0, "users": {}, "day_files": 0})
+
+
+def quota_save():
+    try:
+        with open(QUOTA_FILE, "w") as fh:
+            json.dump(QUOTA, fh)
+    except Exception:
+        pass
+
+
+def quota_take(uid):
+    with QUOTA_LOCK:
+        if QUOTA.get("date") != _today():
+            QUOTA.update({"date": _today(), "global": 0, "users": {}, "day_files": 0})
+        users = QUOTA.setdefault("users", {})
+        used = users.get(str(uid), 0)
+        if used >= DAILY_PER_USER:
+            return False, "quota"
+        if QUOTA.get("global", 0) >= GLOBAL_DAILY:
+            return False, "global"
+        users[str(uid)] = used + 1
+        QUOTA["global"] = QUOTA.get("global", 0) + 1
+        quota_save()
+        return True, ""
+
+
+def quota_left(uid):
+    with QUOTA_LOCK:
+        if QUOTA.get("date") != _today():
+            return DAILY_PER_USER
+        return max(0, DAILY_PER_USER - QUOTA.get("users", {}).get(str(uid), 0))
+
+
+def rate_ok(uid):
+    now = time.time()
+    if now - LAST_REQ.get(uid, 0) < RATE_SECS:
+        return False, int(RATE_SECS - (now - LAST_REQ.get(uid, 0))) + 1
+    LAST_REQ[uid] = now
+    return True, 0
+
+
+def stats_text():
+    with QUOTA_LOCK:
+        return ("⭐ الإجمالي: %d ملف\n📅 النهاردة: %d ملف لـ%d شخص\nالحد اليومي للفرد: %d"
+                % (QUOTA.get("files", 0), QUOTA.get("day_files", 0),
+                   len(QUOTA.get("users", {})), DAILY_PER_USER))
+
+
+
 # ---------------------------------------------------------------- telegram
 def api(method, **params):
     """Plain Bot API call (no file upload)."""
