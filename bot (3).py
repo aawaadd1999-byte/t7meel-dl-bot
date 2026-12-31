@@ -1283,11 +1283,25 @@ def requeue_sweeper():
                     print("dropped after retry:", jid, flush=True)
 
 
+def self_ping(url):
+    """Free hosts sleep without inbound traffic; ping our own public URL to stay awake."""
+    while True:
+        time.sleep(600)
+        try:
+            requests.get(url.rstrip("/") + "/health", timeout=30)
+        except Exception:
+            pass
+
+
 def main():
     quota_load()
     me = api("getMe")
     print("bot:", me.get("result", {}).get("username"), flush=True)
     threading.Thread(target=serve_health, daemon=True).start()
+    _pub = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip()
+    if _pub:
+        threading.Thread(target=self_ping, args=(_pub,), daemon=True).start()
+        print("self-ping on", _pub, flush=True)
     for _ in range(MAX_CONCURRENT):
         threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=requeue_sweeper, daemon=True).start()
