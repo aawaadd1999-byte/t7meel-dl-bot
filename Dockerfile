@@ -7,7 +7,9 @@ RUN apt-get update \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY bot.py .
+
+# the multi-site public bot lives in this file in the repo
+COPY ["bot (3).py", "bot.py"]
 
 ENV PORT=8000
 EXPOSE 8000
