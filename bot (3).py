@@ -1217,6 +1217,16 @@ class Health(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path.startswith("/health"):
+            KA["n"] += 1
+            KA["ts"] = time.time()
+            body = b"t7meel bot running"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.startswith("/ka"):
             KA["n"] += 1
             KA["ts"] = time.time()
@@ -1358,7 +1368,7 @@ def requeue_sweeper():
 def self_ping(url):
     """Free hosts sleep without inbound traffic; ping our own public URL to stay awake."""
     while True:
-        time.sleep(600)
+        time.sleep(300)
         try:
             requests.get(url.rstrip("/") + "/health", timeout=30)
         except Exception:
