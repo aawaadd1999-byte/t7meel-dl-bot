@@ -8,6 +8,7 @@ need a port, 50 MB Bot API upload limit handled by a format ladder + ffmpeg
 re-encode fallback.
 """
 
+import html
 import json
 import os
 import queue
@@ -281,6 +282,56 @@ VIDEO_SELECTOR = (
 )
 SMALL_VIDEO_SELECTOR = "bv*[height<=360]+ba/b[height<=360]/worst"
 
+
+
+# ---------------------------------------------------------------- suno
+# Suno blocks yt-dlp outright, and its CDN serves encrypted audio, so the
+# bytes on cdn*.suno.com are not playable. This public API returns a real MP3.
+SUNO_API = os.environ.get("SUNO_API", "https://sunodownloader.ai/api/download").strip()
+SUNO_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/120 Safari/537.36")
+
+
+def is_suno(url):
+    return "suno.com/" in url or "suno.ai/" in url
+
+
+def suno_title(url):
+    """Song title from the share page: "<title>ورد داخل القلب by Awad khamis | Suno</title>."""
+    try:
+        r = requests.get(url, timeout=25, headers={"User-Agent": SUNO_UA})
+        m = re.search(r"<title>(.*?)</title>", r.text or "", re.S)
+        if m:
+            t = html.unescape(m.group(1)).split("|")[0]
+            t = re.sub(r"\s+by\s+.*$", "", t).strip()
+            if t and "Suno" not in t:
+                return t
+    except Exception as e:
+        print("suno title failed:", e, flush=True)
+    return ""
+
+
+def download_suno(url, progress_cb=None):
+    last = "suno failed"
+    for attempt in range(3):
+        try:
+            r = requests.get(SUNO_API, params={"url": url}, timeout=300,
+                             headers={"User-Agent": SUNO_UA})
+            body = r.content or b""
+            if r.status_code == 200 and len(body) > 50000 and (body[:3] == b"ID3" or body[4:8] == b"ftyp"):
+                title = suno_title(url) or "suno"
+                safe = re.sub(r'[\\/:*?"<>|]+', " ", title).strip()[:80] or "suno"
+                path = os.path.join(WORK, safe + ".mp3")
+                with open(path, "wb") as fh:
+                    fh.write(body)
+                print(f"suno ok size={len(body)} title={safe}", flush=True)
+                return {"ok": True, "file": path, "err": "", "duration": None}
+            last = f"http {r.status_code} size {len(body)}"
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+        print(f"suno attempt {attempt + 1} failed: {last}", flush=True)
+        time.sleep(2)
+    return {"ok": False, "err": last}
 
 
 # ---------------------------------------------------------------- clipto (free public API)
@@ -792,7 +843,12 @@ def handle_job(job):
 
     files = []
     try:
-        if mode == "image":
+        if is_suno(url):
+            res = download_suno(url, progress)
+            if not res.get("ok"):
+                raise RuntimeError(res.get("err") or "فشل تحميل الأغنية من سونو")
+            files = [res["file"]]
+        elif mode == "image":
             path = download_image(url)
             if path:
                 files = [path]
@@ -846,6 +902,7 @@ def handle_job(job):
                 files = [path]
 
         api("deleteMessage", chat_id=chat_id, message_id=status_id)
+        t_up = time.time()
         try:
             JOBS_LOG.append({"url": url, "mode": mode,
                              "files": [os.path.basename(f) for f in files if f],
@@ -859,7 +916,6 @@ def handle_job(job):
                 text="⏳ برفع الملف لتليجرام...")
         except Exception:
             pass
-        t_up = time.time()
         sent = 0
         for f in files:
             if not f or not os.path.exists(f):
@@ -997,6 +1053,7 @@ WELCOME = (
     "• تحميل فيديو من يوتيوب، فيسبوك، إنستجرام، تيك توك، تويتر/X\n"
     "• تنزيل فيديو تيك توك بدون علامة مائية، وريلز إنستجرام، وشورتس يوتيوب\n"
     "• تحميل اغاني وتنزيل صوت من الفيديو (MP3)\n"
+    "• تحميل اغاني سونو (Suno) بجودتها الأصلية\n"
     "• ساوند كلاود، فيميو، ديلي موشن، بنترست، وأغلب مواقع الفيديو والصوت والصور\n\n"
     "هسألك تحب فيديو ولا صوت، وبعدين أبعتلك الملف هنا.\n"
     "الحد الأقصى لتليجرام 50 ميجا، ولو أكبر بضغطه أو أبعتلك الصوت."
@@ -1008,7 +1065,7 @@ HELP = (
     "2) اختار: 🎬 فيديو / 🎵 صوت.\n"
     "3) استنى الملف.\n\n"
     "المواقع المدعومة: يوتيوب وشورتس، تيك توك بدون علامة مائية، إنستجرام ريلز، "
-    "فيسبوك، تويتر/X، بنترست، ساوند كلاود، فيميو، ديلي موشن، وأغلب مواقع الفيديو.\n\n"
+    "فيسبوك، تويتر/X، بنترست، ساوند كلاود، فيميو، ديلي موشن، سونو، وأغلب مواقع الفيديو.\n\n"
     "أوامر: /start /help /stats /limit\n"
     "لو اللينك مش شغال، ممكن الموقع محتاج تسجيل دخول، قوللي وأنا أشوف."
 )
@@ -1141,6 +1198,10 @@ def handle_update(u):
         return
 
     url = urls[0].rstrip(").,،؟!")
+    if is_suno(url):
+        JOB_ID += 1
+        JOBS.put({"url": url, "mode": "audio", "chat_id": chat_id, "msg_id": msg["message_id"]})
+        return
     kb = {"inline_keyboard": [[
         {"text": "🎬 فيديو", "callback_data": f"video|{url}"},
         {"text": "🎵 صوت", "callback_data": f"audio|{url}"},
