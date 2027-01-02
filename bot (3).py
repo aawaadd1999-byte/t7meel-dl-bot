@@ -592,6 +592,10 @@ def youtube_hq(url, progress_cb):
 
 
 def download_video(url, progress_cb):
+    if is_instagram(url):
+        ig = instagram_media(url, progress_cb)
+        if ig.get("ok"):
+            return ig
     if is_youtube(url) and YT_HQ_ON:
         hq = youtube_hq(url, progress_cb)
         if hq.get("ok") and os.path.getsize(hq["file"]) <= MAX_UPLOAD:
@@ -679,6 +683,65 @@ def _mp3_from_file(src, title):
     return {"ok": False, "file": None, "err": "audio convert failed"}
 
 
+def is_instagram(url):
+    return "instagram.com/" in url or "instagr.am/" in url
+
+
+IG_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/120 Safari/537.36")
+
+
+def _ig_code(url):
+    m = re.search(r"instagram\.com/(?:[A-Za-z0-9_.]+/)?(?:reel|reels|p|tv|share/reel)/([A-Za-z0-9_-]+)", url)
+    return m.group(1) if m else ""
+
+
+def instagram_media(url, progress_cb=None):
+    """Instagram refuses datacenter IPs without a login: try yt-dlp, then the public embed page."""
+    code = _ig_code(url)
+    res = run_ytdlp(url, ["-f", "mp4/best"], progress_cb)
+    if res.get("ok") and res.get("file") and os.path.getsize(res["file"]) > 10240:
+        return res
+    print("ig ytdlp failed:", str(res.get("err"))[:160], flush=True)
+    if not code:
+        return {"ok": False, "file": None, "err": "no instagram shortcode in the link"}
+    for path in ("https://www.instagram.com/p/%s/embed/captioned/" % code,
+                 "https://www.instagram.com/reel/%s/embed/captioned/" % code):
+        try:
+            r = requests.get(path, timeout=40, headers={"User-Agent": IG_UA,
+                                                        "Accept-Language": "en-US,en;q=0.9"})
+        except Exception as e:
+            print("ig embed page failed:", e, flush=True)
+            continue
+        body = r.text or ""
+        m = re.search(r'https://[^"\\\s]+?\.mp4[^"\\\s]*', body)
+        src = m.group(0) if m else ""
+        if not src:
+            m = re.search(r'"video_url":"(https:[^"]+)"', body)
+            src = m.group(1) if m else ""
+        src = src.replace("\\u0026", "&").replace("\\/", "/")
+        if not src:
+            print("ig embed: no media url (%s bytes)" % len(body), flush=True)
+            continue
+        dst = os.path.join(WORK, "ig_%s.mp4" % code)
+        try:
+            with requests.get(src, stream=True, timeout=180,
+                              headers={"User-Agent": IG_UA}) as vr:
+                if vr.status_code != 200:
+                    print("ig media http", vr.status_code, flush=True)
+                    continue
+                with open(dst, "wb") as fh:
+                    for ch in vr.iter_content(262144):
+                        if ch:
+                            fh.write(ch)
+            if os.path.getsize(dst) > 10240:
+                return {"ok": True, "file": dst, "err": "", "duration": None}
+            os.remove(dst)
+        except Exception as e:
+            print("ig media dl failed:", e, flush=True)
+    return {"ok": False, "file": None, "err": "instagram refused every route"}
+
+
 def _audio_ok(p):
     """A download only counts when the file is really there and not empty."""
     try:
@@ -688,6 +751,17 @@ def _audio_ok(p):
 
 
 def download_audio(url, progress_cb):
+    if is_instagram(url):
+        ig = instagram_media(url, progress_cb)
+        if ig.get("ok"):
+            r = _mp3_from_file(ig["file"], "instagram_" + (_ig_code(url) or "clip"))
+            try:
+                os.remove(ig["file"])
+            except OSError:
+                pass
+            if r.get("ok") and _audio_ok(r.get("file")):
+                return r
+            print("ig audio extract failed:", r.get("err"), flush=True)
     if is_youtube(url):
         a0 = youtube_via_worker(url, "audio", progress_cb)
         if a0.get("ok") and _audio_ok(a0.get("file")):
@@ -1000,7 +1074,12 @@ def handle_job(job):
         except Exception:
             pass
         if not sent:
-            reply(chat_id, "مقدرتش أطلع ملف من اللينك ده.", msg_id)
+            if is_instagram(url):
+                reply(chat_id,
+                      "إنستجرام مش بيرد على السيرفر من غير تسجيل دخول.\n"
+                      "اللينكات العامة (ريلز وبوستات) هي اللي بتشتغل، ولو الحساب خاص مش هينفع.", msg_id)
+            else:
+                reply(chat_id, "مقدرتش أطلع ملف من اللينك ده.", msg_id)
     except Exception as e:
         _err = f"{type(e).__name__}: {e}"
         raise
@@ -1355,7 +1434,22 @@ class Health(BaseHTTPRequestHandler):
                    "mode": (q.get("mode") or ["video"])[0],
                    "chat_id": int((q.get("chat_id") or ["0"])[0] or 0),
                    "msg_id": int((q.get("msg_id") or ["0"])[0] or 0)}
-            if job["mode"] == "vhq":
+            if job["mode"] == "ig-probe":
+                def _probe_ig(u=job["url"]):
+                    t0 = time.time()
+                    r = download_video(u, None)
+                    sz = os.path.getsize(r["file"]) if r.get("ok") and r.get("file") and os.path.exists(r["file"]) else 0
+                    try:
+                        if r.get("file") and os.path.exists(r["file"]):
+                            os.remove(r["file"])
+                    except OSError:
+                        pass
+                    JOBS_LOG.append({"url": u, "mode": "ig-probe", "size": sz,
+                                     "err": str(r.get("err"))[:160],
+                                     "secs": round(time.time() - t0, 1), "ts": time.time()})
+                    del JOBS_LOG[:-40]
+                threading.Thread(target=_probe_ig, daemon=True).start()
+            elif job["mode"] == "vhq":
                 def _probe_vhq(u=job["url"]):
                     t0 = time.time()
                     r = youtube_via_worker(u, "vhq", None, timeout=600)
