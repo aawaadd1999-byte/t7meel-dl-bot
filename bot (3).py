@@ -484,7 +484,21 @@ def youtube_via_worker(url, mode, progress_cb=None, timeout=900):
                     if time.time() > deadline:
                         raise TimeoutError("worker stream too slow")
         except Exception as e:
+            try:
+                os.remove(raw)
+            except OSError:
+                pass
             return {"ok": False, "file": None, "err": f"worker dl: {e}"[:200]}
+        try:
+            got = os.path.getsize(raw)
+        except OSError:
+            got = 0
+        if got < 10240:
+            try:
+                os.remove(raw)
+            except OSError:
+                pass
+            return {"ok": False, "file": None, "err": f"worker sent {got} bytes"}
         out = os.path.join(WORK, title + ".worker.mp3")
         try:
             subprocess.run([FFMPEG, "-y", "-i", raw, "-vn", "-c:a", "libmp3lame",
@@ -665,36 +679,44 @@ def _mp3_from_file(src, title):
     return {"ok": False, "file": None, "err": "audio convert failed"}
 
 
+def _audio_ok(p):
+    """A download only counts when the file is really there and not empty."""
+    try:
+        return bool(p) and os.path.exists(p) and os.path.getsize(p) > 10240
+    except OSError:
+        return False
+
+
 def download_audio(url, progress_cb):
     if is_youtube(url):
         a0 = youtube_via_worker(url, "audio", progress_cb)
-        if a0.get("ok"):
+        if a0.get("ok") and _audio_ok(a0.get("file")):
             title = re.sub(r"[^\w\- .]+", "_", os.path.splitext(os.path.basename(a0["file"]))[0])[:60]
             r0 = _mp3_from_file(a0["file"], title)
             try:
                 os.remove(a0["file"])
             except OSError:
                 pass
-            if r0.get("ok"):
+            if r0.get("ok") and _audio_ok(r0.get("file")):
                 return r0
         # fallback: pull the progressive mp4 and extract its audio
         v = youtube_via_worker(url, "video", progress_cb)
-        if v.get("ok") and v.get("has_audio", True):
+        if v.get("ok") and v.get("has_audio", True) and _audio_ok(v.get("file")):
             title = re.sub(r"[^\w\- .]+", "_", os.path.splitext(os.path.basename(v["file"]))[0])[:60]
             r = _mp3_from_file(v["file"], title)
             try:
                 os.remove(v["file"])
             except OSError:
                 pass
-            if r.get("ok"):
+            if r.get("ok") and _audio_ok(r.get("file")):
                 return r
         w = youtube_via_worker(url, "audio", progress_cb)
-        if w.get("ok"):
+        if w.get("ok") and _audio_ok(w.get("file")):
             return {"ok": True, "file": w["file"], "err": ""}
         print("worker audio failed:", w.get("err"), flush=True)
     if is_youtube(url) and CLIPTO_ON:
         c = youtube_via_clipto(url, "audio", progress_cb)
-        if c.get("ok"):
+        if c.get("ok") and _audio_ok(c.get("file")):
             return {"ok": True, "file": c["file"], "err": ""}
         print("clipto audio failed:", c.get("err"), flush=True)
     return run_ytdlp(url, ["-f", "ba/b", "-x", "--audio-format", "mp3",
@@ -918,7 +940,15 @@ def handle_job(job):
             pass
         sent = 0
         for f in files:
-            if not f or not os.path.exists(f):
+            if not f or not os.path.exists(f) or os.path.getsize(f) == 0:
+                try:
+                    JOBS_LOG.append({"url": url, "mode": mode, "stage": "missing-file",
+                                     "file": os.path.basename(f) if f else "",
+                                     "ts": time.time()})
+                    del JOBS_LOG[:-40]
+                except Exception:
+                    pass
+                print("missing file for", url, f, flush=True)
                 continue
             size = os.path.getsize(f)
             name = os.path.basename(f)
